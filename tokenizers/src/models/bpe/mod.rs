@@ -4,6 +4,7 @@ use std::{iter, mem};
 mod model;
 #[cfg(feature = "parity-aware-bpe")]
 pub mod parity_trainer;
+mod prefix_atoms;
 mod serialization;
 pub mod trainer;
 mod word;

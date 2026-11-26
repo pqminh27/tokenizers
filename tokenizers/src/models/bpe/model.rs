@@ -1,4 +1,6 @@
-use super::{super::OrderedVocabIter, trainer::BpeTrainer, Error, Pair, Word};
+use super::{
+    super::OrderedVocabIter, prefix_atoms::PrefixAtoms, trainer::BpeTrainer, Error, Pair, Word,
+};
 use crate::tokenizer::{Model, Result, Token};
 use crate::utils::cache::{DEFAULT_CACHE_CAPACITY, MAX_LENGTH};
 use crate::utils::iter::ResultShunt;
@@ -102,6 +104,7 @@ struct Config {
     fuse_unk: bool,
     byte_fallback: bool,
     ignore_merges: bool,
+    prefix_atoms: bool,
 }
 
 /// A `BpeBuilder` can be used to create a `BPE` model with a custom configuration.
@@ -124,6 +127,7 @@ impl Default for BpeBuilder {
                 fuse_unk: false,
                 byte_fallback: false,
                 ignore_merges: false,
+                prefix_atoms: false,
             },
         }
     }
@@ -209,6 +213,14 @@ impl BpeBuilder {
         self
     }
 
+    /// Set the `prefix_atoms` option. A word that starts with a token the merges do not rebuild
+    /// from its own characters then emits that token first and merges the rest.
+    #[must_use]
+    pub fn prefix_atoms(mut self, prefix_atoms: bool) -> Self {
+        self.config.prefix_atoms = prefix_atoms;
+        self
+    }
+
     /// Returns a `BPE` model that uses the `BpeBuilder`'s configuration.
     pub fn build(mut self) -> Result<BPE> {
         // Validate dropout.
@@ -276,19 +288,26 @@ impl BpeBuilder {
 
         // merges.insert(pair, (rank as u32, *new_id));
 
-        Ok(BPE {
+        let mut bpe = BPE {
             vocab,
             vocab_r,
             merges: merge_map,
             cache,
-            dropout: self.config.dropout,
+            // Dropout is set after the prefix atoms, which are found with plain merges.
+            dropout: None,
             unk_token: self.config.unk_token,
             continuing_subword_prefix: self.config.continuing_subword_prefix,
             end_of_word_suffix: self.config.end_of_word_suffix,
             fuse_unk: self.config.fuse_unk,
             byte_fallback: self.config.byte_fallback,
             ignore_merges: self.config.ignore_merges,
-        })
+            prefix_atoms: PrefixAtoms::default(),
+        };
+        if self.config.prefix_atoms {
+            bpe.prefix_atoms = bpe.tokens_merges_do_not_rebuild()?;
+        }
+        bpe.dropout = self.config.dropout;
+        Ok(bpe)
     }
 }
 
@@ -319,6 +338,9 @@ pub struct BPE {
     pub byte_fallback: bool,
     /// Whether or not to direct output words if they are part of the vocab.
     pub ignore_merges: bool,
+    /// [`Model::tokenize`] emits the longest prefix atom that starts a word, then merges the rest.
+    /// Empty unless the `prefix_atoms` option is set.
+    pub(crate) prefix_atoms: PrefixAtoms,
 }
 
 impl std::fmt::Debug for BPE {
@@ -333,6 +355,7 @@ impl std::fmt::Debug for BPE {
             .field("vocab", &self.vocab.len())
             .field("merges", &self.merges.len())
             .field("ignore_merges", &self.ignore_merges)
+            .field("prefix_atoms", &self.prefix_atoms.len())
             .finish()
     }
 }
@@ -360,6 +383,7 @@ impl Clone for BPE {
             fuse_unk: self.fuse_unk,
             byte_fallback: self.byte_fallback,
             ignore_merges: self.ignore_merges,
+            prefix_atoms: self.prefix_atoms.clone(),
         }
     }
 }
@@ -549,6 +573,40 @@ impl BPE {
         Ok(word)
     }
 
+    // Inkling-2 was trained with a backtracking encoder, which emits these tokens inside longer
+    // words. Merging never does.
+    fn tokens_merges_do_not_rebuild(&self) -> Result<PrefixAtoms> {
+        let mut atoms = PrefixAtoms::default();
+        for (token, &id) in &self.vocab {
+            if token.chars().nth(1).is_none() {
+                continue;
+            }
+            let word = self.merge_word(token)?;
+            if !word.get_chars_iter().eq([id]) {
+                atoms.insert(token.clone(), id);
+            }
+        }
+        Ok(atoms)
+    }
+
+    /// Emits the longest prefix atom that starts `sequence`, then tokenizes the rest.
+    /// Returns `None` when no prefix atom applies.
+    fn tokenize_after_prefix_atom(&self, sequence: &str) -> Result<Option<Vec<Token>>> {
+        let Some((atom, id)) = self.prefix_atoms.longest_prefix(sequence) else {
+            return Ok(None);
+        };
+        if self.ignore_merges && self.vocab.contains_key(sequence) {
+            return Ok(None);
+        }
+        let len = atom.len();
+        let mut tokens = vec![Token::new(id, atom.to_owned(), (0, len))];
+        for mut token in self.tokenize(&sequence[len..])? {
+            token.offsets = (token.offsets.0 + len, token.offsets.1 + len);
+            tokens.push(token);
+        }
+        Ok(Some(tokens))
+    }
+
     fn word_to_tokens<'a>(&'a self, word: &'a Word) -> impl Iterator<Item = Token> + 'a {
         word.get_chars_iter()
             .zip(word.get_offsets_iter())
@@ -601,6 +659,11 @@ impl Model for BPE {
     fn tokenize(&self, sequence: &str) -> Result<Vec<Token>> {
         if sequence.is_empty() {
             return Ok(vec![]);
+        }
+        if !self.prefix_atoms.is_empty() {
+            if let Some(tokens) = self.tokenize_after_prefix_atom(sequence)? {
+                return Ok(tokens);
+            }
         }
 
         if self.dropout.is_none() || self.dropout == Some(0.0) {
@@ -1071,6 +1134,44 @@ mod tests {
             .unwrap();
         let tokens = bpe.tokenize("\n").unwrap();
         assert_eq!(tokens, vec![Token::new(1u32, "<0x0A>".into(), (0, 1)),]);
+    }
+
+    #[test]
+    fn prefix_atoms_emit_a_leading_token_merges_cannot_build() {
+        let vocab: Vocab = [
+            ("a".into(), 0),
+            ("b".into(), 1),
+            ("c".into(), 2),
+            ("d".into(), 3),
+            ("x".into(), 4),
+            ("bc".into(), 5),
+            ("abcd".into(), 6),
+        ]
+        .iter()
+        .cloned()
+        .collect();
+        let merges: Merges = vec![("b".into(), "c".into())];
+        let merging = BPE::new(vocab.clone(), merges.clone());
+        let with_atoms = BpeBuilder::default()
+            .vocab_and_merges(vocab, merges)
+            .prefix_atoms(true)
+            .build()
+            .unwrap();
+
+        let ids: Vec<u32> = merging
+            .tokenize("abcdx")
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [0, 5, 3, 4]);
+        assert_eq!(
+            with_atoms.tokenize("abcdx").unwrap(),
+            [
+                Token::new(6, "abcd".into(), (0, 4)),
+                Token::new(4, "x".into(), (4, 5)),
+            ]
+        );
     }
 
     #[test]
